@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Super Mario Bros</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; margin: auto; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+<script>
+'use strict';
+
+/* ═══════════════════════════════════════════════════════
+   GLOBAL STATE
+═══════════════════════════════════════════════════════ */
+const GD = {
+  score:0, coins:0, lives:3, world:'1-1',
+  levelKey:'level1', time:300,
+  isBig:false, isInvincible:false,
+  reset(){ this.score=0;this.coins=0;this.lives=3;
+    this.time=300;this.isBig=false;this.isInvincible=false; }
+};
+
+/* ═══════════════════════════════════════════════════════
+   AUDIO  (Web Audio API — procedural 8-bit)
+═══════════════════════════════════════════════════════ */
+const SFX = {
+  _ctx:null,
+  ctx(){ if(!this._ctx) this._ctx=new(window.AudioContext||window.webkitAudioContext)();
+         if(this._ctx.state==='suspended') this._ctx.resume(); return this._ctx; },
+  _tone(type,f0,f1,dur,vol=0.25){
+    try{
+      const c=this.ctx(), o=c.createOscillator(), g=c.createGain();
+      o.connect(g); g.connect(c.destination);
+      o.type=type;
+      o.frequency.setValueAtTime(f0,c.currentTime);
+      if(f1) o.frequency.exponentialRampToValueAtTime(f1,c.currentTime+dur);
+      g.gain.setValueAtTime(vol,c.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001,c.currentTime+dur);
+      o.start(); o.stop(c.currentTime+dur+0.01);
+    }catch(e){}
+  },
+  _noise(dur,vol=0.2){
+    try{
+      const c=this.ctx(), sr=c.sampleRate,
+            buf=c.createBuffer(1,sr*dur,sr), d=buf.getChannelData(0);
+      for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+      const s=c.createBufferSource(), g=c.createGain();
+      s.buffer=buf; s.connect(g); g.connect(c.destination);
+      g.gain.setValueAtTime(vol,c.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001,c.currentTime+dur);
+      s.start(); s.stop(c.currentTime+dur+0.01);
+    }catch(e){}
+  },
+  jump()    { this._tone('square',300,150,0.1); },
+  coin()    { this._tone('triangle',988,988,0.08);
+              setTimeout(()=>this._tone('triangle',1319,1319,0.08),80); },
+  stomp()   { this._tone('square',200,200,0.05); },
+  powerup() { this._tone('sawtooth',200,800,0.3); },
+  bump()    { this._tone('square',100,100,0.05); },
+  breakBlk(){ this._noise(0.1,0.3); },
+  death()   { this._tone('square',400,100,0.5); },
+  oneUp()   { [523,659,784,1047].forEach((f,i)=>setTimeout(()=>this._tone('triangle',f,f,0.15),i*150)); },
+  clear()   { [261,330,392,523].forEach((f,i)=>setTimeout(()=>this._tone('triangle',f,f,0.3),i*300)); },
+  over()    { [392,330,261].forEach((f,i)=>setTimeout(()=>this._tone('square',f,f,0.4),i*400)); },
+  _bgOn:false, _bgTimer:null,
+  bgStart(){
+    if(this._bgOn) return; this._bgOn=true;
+    const melody=[
+      [659,100],[659,100],[0,100],[659,100],[0,100],[523,100],[659,100],
+      [784,100],[0,200],[392,100],[0,200],[523,100],[0,150],[392,100],
+      [0,150],[330,100],[0,100],[440,100],[494,100],[0,100],[466,100],[440,100],
+      [0,100],[392,120],[659,120],[784,120],[880,100],[0,100],[698,100],[784,100],
+      [0,100],[659,100],[0,100],[523,100],[587,100],[494,100]
+    ];
+    let idx=0;
+    const tick=()=>{
+      if(!this._bgOn) return;
+      const [f,d]=melody[idx++%melody.length];
+      if(f>0) this._tone('square',f,f,d*0.85/1000,0.12);
+      this._bgTimer=setTimeout(tick,d);
+    };
+    tick();
+  },
+  bgStop(){ this._bgOn=false; clearTimeout(this._bgTimer); }
+};
+
+/* ═══════════════════════════════════════════════════════
+   SPRITE FACTORY  (Canvas-drawn pixel art)
+═══════════════════════════════════════════════════════ */
+function mkC(w,h){ const c=document.createElement('canvas'); c.width=w; c.height=h; return c; }
+
+function buildSprites(scene){
+  /* ── Mario Small ── */
+  const marioBase=(c,legF)=>{
+    const g=c.getContext('2d');
+    const R='#E52521',BR='#A05421',BL='#9CE2FF',DBR='#7A3D10';
+    // hat
+    g.fillStyle=R; g.fillRect(5,0,6,2); g.fillRect(4,2,8,5);
+    // face
+    g.fillStyle=BR; g.fillRect(4,3,3,2); g.fillRect(9,3,3,2);
+    // eyes
+    g.fillStyle='#000'; g.fillRect(6,3,2,1); g.fillRect(10,3,2,1);
+    // overalls
+    g.fillStyle=BL; g.fillRect(3,7,10,5); g.fillRect(2,8,12,3);
+    // arms
+    g.fillStyle=R; g.fillRect(2,9,2,2); g.fillRect(12,9,2,2);
+    // buttons
+    g.fillStyle='#000'; g.fillRect(6,10,1,1); g.fillRect(9,10,1,1);
+    // shoes
+    g.fillStyle=DBR;
+    if(legF===0){ g.fillRect(4,12,8,2); g.fillRect(3,14,4,2); g.fillRect(9,14,4,2); }
+    else if(legF===1){ g.fillRect(4,12,4,4); g.fillRect(9,12,3,2); g.fillRect(9,14,2,2); }
+    else { g.fillRect(9,12,3,4); g.fillRect(4,12,4,2); g.fillRect(4,14,2,2); }
+  };
+  ['idle',...[0,1,2],'jump'].forEach((k,i)=>{
+    const c=mkC(16,16); marioBase(c, k==='idle'||k==='jump'?0:k);
+    scene.textures.addCanvas('m_'+k, c);
+  });
+
+  /* ── Mario Big (16×32) ── */
+  const marioBigBase=(c,legF)=>{
+    const g=c.getContext('2d');
+    const R='#E52521',BR='#A05421',BL='#9CE2FF',DBR='#7A3D10';
+    g.fillStyle=R; g.fillRect(5,0,6,2); g.fillRect(4,2,8,5);
+    g.fillStyle=BR; g.fillRect(4,3,3,2); g.fillRect(9,3,3,2);
+    g.fillStyle='#000'; g.fillRect(6,3,2,1); g.fillRect(10,3,2,1);
+    g.fillStyle=BL; g.fillRect(2,7,12,9); g.fillRect(1,10,14,4);
+    g.fillStyle=R; g.fillRect(1,11,2,3); g.fillRect(13,11,2,3);
+    g.fillStyle='#000'; g.fillRect(6,14,1,1); g.fillRect(9,14,1,1);
+    g.fillStyle=R; g.fillRect(4,16,8,4);
+    g.fillStyle=DBR;
+    if(legF===0){ g.fillRect(4,20,8,4); g.fillRect(3,24,4,2); g.fillRect(9,24,4,2); }
+    else if(legF===1){ g.fillRect(4,20,4,6); g.fillRect(9,20,3,4); g.fillRect(9,24,2,3); }
+    else { g.fillRect(9,20,3,6); g.fillRect(4,20,4,4); g.fillRect(4,24,2,3); }
+  };
+  ['idle',...[0,1,2],'jump'].forEach(k=>{
+    const c=mkC(16,32); marioBigBase(c, k==='idle'||k==='jump'?0:k);
+    scene.textures.addCanvas('mb_'+k, c);
+  });
+
+  /* ── Goomba ── */
+  for(let f=0;f<2;f++){
+    const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#B13425'; g.fillRect(2,0,12,3); g.fillRect(1,3,14,4); g.fillRect(0,7,16,4);
+    g.fillStyle='#000'; g.fillRect(3,3,3,3); g.fillRect(10,3,3,3);
+    g.fillStyle='#FFF'; g.fillRect(4,4,1,1); g.fillRect(11,4,1,1);
+    // eyebrows angry
+    g.fillStyle='#000'; g.fillRect(3,2,4,1); g.fillRect(9,2,4,1);
+    g.fillStyle='#7A3D10';
+    g.fillRect(2,11,4,5); g.fillRect(10,11,4,5);
+    if(f===1){ g.fillRect(0,12,3,4); g.fillRect(13,12,3,4); }
+    scene.textures.addCanvas('goomba'+f, c);
+  }
+  { const c=mkC(16,8),g=c.getContext('2d');
+    g.fillStyle='#B13425'; g.fillRect(1,0,14,4); g.fillRect(0,4,16,4);
+    g.fillStyle='#000'; g.fillRect(3,1,3,2); g.fillRect(10,1,3,2);
+    scene.textures.addCanvas('goomba_dead', c); }
+
+  /* ── Koopa ── */
+  for(let f=0;f<2;f++){
+    const c=mkC(16,24),g=c.getContext('2d');
+    g.fillStyle='#228B22'; g.fillRect(2,4,12,14); g.fillRect(1,6,14,10);
+    g.fillStyle='#F8B000'; g.fillRect(3,0,10,6);
+    g.fillStyle='#000'; g.fillRect(5,1,2,2); g.fillRect(9,1,2,2);
+    g.fillStyle='#FFF'; g.fillRect(5,1,1,1); g.fillRect(9,1,1,1);
+    g.fillStyle='#FFFFFF'; g.fillRect(4,7,8,8);
+    g.fillStyle='#228B22'; g.fillRect(5,8,6,6);
+    g.fillStyle='#7A3D10'; g.fillRect(4,18,3,6); g.fillRect(9,18,3,6);
+    if(f===1){ g.fillRect(1,19,4,5); g.fillRect(11,19,4,5); }
+    scene.textures.addCanvas('koopa'+f, c);
+  }
+  { const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#228B22'; g.fillRect(1,0,14,16);
+    g.fillStyle='#FFFFFF'; g.fillRect(3,3,10,10);
+    g.fillStyle='#228B22'; g.fillRect(5,5,6,6);
+    g.fillStyle='#F8B000'; g.fillRect(7,7,2,2);
+    scene.textures.addCanvas('koopa_shell', c); }
+
+  /* ── Tiles ── */
+  // Ground
+  { const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#A05421'; g.fillRect(0,0,16,16);
+    g.fillStyle='#C86818'; g.fillRect(0,0,16,4);
+    g.fillStyle='#FFB04A'; g.fillRect(0,0,16,1); g.fillRect(0,0,1,4);
+    g.fillStyle='#7A3D10'; g.fillRect(0,4,16,1); g.fillRect(4,0,1,4); g.fillRect(12,0,1,4);
+    scene.textures.addCanvas('ground', c); }
+
+  // Brick
+  { const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#B13425'; g.fillRect(0,0,16,16);
+    g.fillStyle='#CC4433'; g.fillRect(0,0,8,7); g.fillRect(9,8,7,7);
+    g.fillStyle='#8B1A0A'; g.fillRect(0,7,16,1); g.fillRect(8,0,1,7); g.fillRect(0,15,16,1);
+    scene.textures.addCanvas('brick', c); }
+
+  // Question block
+  { const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#F8B000'; g.fillRect(0,0,16,16);
+    g.fillStyle='#C88000'; g.fillRect(1,1,14,14);
+    g.fillStyle='#F8B000'; g.fillRect(2,2,12,12);
+    g.fillStyle='#FFF'; g.fillRect(5,3,6,2); g.fillRect(9,5,2,2); g.fillRect(6,7,4,2); g.fillRect(6,11,4,2);
+    g.fillStyle='#C88000'; g.fillRect(0,0,1,16); g.fillRect(0,0,16,1);
+    g.fillStyle='#8B6000'; g.fillRect(15,0,1,16); g.fillRect(0,15,16,1);
+    scene.textures.addCanvas('question', c); }
+
+  // Used block
+  { const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#6C6C6C'; g.fillRect(0,0,16,16);
+    g.fillStyle='#999'; g.fillRect(2,2,12,12);
+    g.fillStyle='#6C6C6C'; g.fillRect(4,4,8,8);
+    g.fillStyle='#444'; g.fillRect(0,0,1,16); g.fillRect(0,0,16,1);
+    g.fillStyle='#888'; g.fillRect(15,0,1,16); g.fillRect(0,15,16,1);
+    scene.textures.addCanvas('used_block', c); }
+
+  // Pipe top
+  { const c=mkC(32,16),g=c.getContext('2d');
+    g.fillStyle='#228B22'; g.fillRect(0,0,32,16);
+    g.fillStyle='#00AA00'; g.fillRect(1,2,30,14);
+    g.fillStyle='#67E05C'; g.fillRect(2,3,6,11); g.fillRect(2,2,28,3);
+    g.fillStyle='#004400'; g.fillRect(30,2,2,14); g.fillRect(0,0,32,2);
+    scene.textures.addCanvas('pipe_top', c); }
+
+  // Pipe body
+  { const c=mkC(32,16),g=c.getContext('2d');
+    g.fillStyle='#228B22'; g.fillRect(0,0,32,16);
+    g.fillStyle='#00AA00'; g.fillRect(2,0,28,16);
+    g.fillStyle='#67E05C'; g.fillRect(3,0,5,16);
+    g.fillStyle='#004400'; g.fillRect(0,0,2,16); g.fillRect(30,0,2,16);
+    scene.textures.addCanvas('pipe_body', c); }
+
+  // Flag pole (thin vertical)
+  { const c=mkC(6,160),g=c.getContext('2d');
+    g.fillStyle='#A8A8A8'; g.fillRect(2,0,2,160);
+    g.fillStyle='#FFF'; g.fillRect(2,0,1,160);
+    g.fillStyle='#FFD700'; g.fillRect(1,0,4,4);
+    scene.textures.addCanvas('flag_pole', c); }
+
+  // Flag
+  { const c=mkC(20,14),g=c.getContext('2d');
+    g.fillStyle='#67E05C'; g.fillRect(0,0,20,7);
+    g.fillStyle='#228B22'; g.fillRect(0,7,20,7);
+    scene.textures.addCanvas('flag', c); }
+
+  // Coin (4 anim frames)
+  [10,6,2,6].forEach((w,f)=>{
+    const c=mkC(16,16),g=c.getContext('2d');
+    const x=(16-w)/2;
+    g.fillStyle='#FFD700'; g.fillRect(x,2,w,12);
+    g.fillStyle='#FFA500'; g.fillRect(x+1,3,Math.max(0,w-2),10);
+    if(w>3){ g.fillStyle='#FFF'; g.fillRect(x+1,3,2,4); }
+    scene.textures.addCanvas('coin'+f, c);
+  });
+
+  // Mushroom
+  { const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#E52521'; g.fillRect(3,0,10,2); g.fillRect(1,2,14,6); g.fillRect(0,7,16,4);
+    g.fillStyle='#FFF'; g.fillRect(1,3,4,4); g.fillRect(11,3,4,4); g.fillRect(5,1,2,3);
+    g.fillStyle='#A05421'; g.fillRect(4,11,8,5); g.fillRect(3,12,10,2);
+    scene.textures.addCanvas('mushroom', c); }
+
+  // Star
+  { const c=mkC(16,16),g=c.getContext('2d');
+    g.fillStyle='#FFD700';
+    g.beginPath();
+    for(let i=0;i<5;i++){
+      const a=(i*4*Math.PI/5)-Math.PI/2;
+      const xi=8+6.5*Math.cos(a), yi=8+6.5*Math.sin(a);
+      i===0?g.moveTo(xi,yi):g.lineTo(xi,yi);
+    }
+    g.closePath(); g.fill();
+    scene.textures.addCanvas('star', c); }
+
+  // Cloud
+  { const c=mkC(48,24),g=c.getContext('2d');
+    g.fillStyle='#FFF';
+    g.fillRect(8,12,32,12); g.fillRect(4,8,40,16);
+    g.fillRect(12,4,24,20); g.fillRect(18,0,18,24);
+    g.fillStyle='#DDD'; g.fillRect(4,20,40,4);
+    scene.textures.addCanvas('cloud', c); }
+
+  // Hill
+  { const c=mkC(64,32),g=c.getContext('2d');
+    g.fillStyle='#228B22';
+    g.beginPath(); g.arc(32,32,31,Math.PI,0); g.fill();
+    g.fillStyle='#67E05C';
+    g.beginPath(); g.arc(32,28,14,Math.PI,0); g.fill();
+    scene.textures.addCanvas('hill', c); }
+
+  // Bush
+  { const c=mkC(48,16),g=c.getContext('2d');
+    g.fillStyle='#228B22';
+    g.fillRect(0,8,48,8); g.fillRect(4,4,40,12); g.fillRect(12,0,24,16);
+    g.fillStyle='#67E05C'; g.fillRect(4,4,8,4); g.fillRect(20,0,8,4);
+    scene.textures.addCanvas('bush', c); }
+
+  // Heart full / empty
+  { const c=mkC(14,12),g=c.getContext('2d');
+    g.fillStyle='#E52521';
+    g.fillRect(1,3,5,2); g.fillRect(8,3,5,2);
+    g.fillRect(0,5,14,5); g.fillRect(2,10,10,2); g.fillRect(4,12,6,0);
+    scene.textures.addCanvas('heart', c); }
+  { const c=mkC(14,12),g=c.getContext('2d');
+    g.strokeStyle='#888'; g.lineWidth=1;
+    g.strokeRect(1,3,5,2); g.strokeRect(8,3,5,2);
+    scene.textures.addCanvas('heart_empty', c); }
+
+  // Particle dot
+  { const c=mkC(6,6),g=c.getContext('2d');
+    g.fillStyle='#FFD700'; g.fillRect(0,0,6,6);
+    scene.textures.addCanvas('dot', c); }
+}
+
+/* ═══════════════════════════════════════════════════════
+   LEVEL DATA
+═══════════════════════════════════════════════════════ */
+const T=16;
+
+function buildLevel1(){
+  const W=220, H=15;
+  const rows=Array.from({length:H},()=>new Array(W).fill(0));
+  const s=(r,c,v)=>{ if(r>=0&&r<H&&c>=0&&c<W) rows[r][c]=v; };
+  const gnd=(c1,c2)=>{ for(let c=c1;c<=c2;c++){s(13,c,1);s(14,c,1);} };
+  const plat=(r,c1,c2,t=1)=>{ for(let c=c1;c<=c2;c++) s(r,c,t); };
+
+  gnd(0,68); gnd(71,85); gnd(88,100); gnd(103,133);
+  gnd(137,166); gnd(169,200); gnd(203,219);
+
+  // ? blocks
+  s(9,15,2); s(9,20,3); s(9,21,5); s(9,22,3); s(9,23,5); s(9,24,2);
+  s(4,24,4); // star block high
+  // bricks
+  s(9,77,5); s(9,78,3); s(9,79,5); s(9,80,5);
+  s(9,87,2); s(9,91,3); s(9,92,5);
+  // platforms
+  plat(7,118,122); plat(6,127,131); plat(5,136,140);
+  plat(7,148,151); plat(7,160,163);
+  // pipes [row_top, col]
+  [[11,28],[10,38],[9,46],[9,57]].forEach(([r,c])=>{
+    s(r,c,7); for(let rr=r+1;rr<=13;rr++) s(rr,c,8);
+  });
+  // coins arcs
+  for(let c=10;c<14;c++) s(6,c,'c');
+  for(let c=17;c<21;c++) s(7,c,'c');
+  for(let c=107;c<113;c++) s(8,c,'c');
+  // enemies
+  [22,40,50,51,63,73,94].forEach(c=>s(12,c,'g'));
+  [32,60].forEach(c=>s(12,c,'k'));
+  // mario start & flag
+  s(12,2,'M'); s(3,212,'F');
+  return {map:rows,world:'1-1',W,H};
+}
+
+function buildLevel2(){
+  const W=240, H=15;
+  const rows=Array.from({length:H},()=>new Array(W).fill(0));
+  const s=(r,c,v)=>{ if(r>=0&&r<H&&c>=0&&c<W) rows[r][c]=v; };
+  const gnd=(c1,c2)=>{ for(let c=c1;c<=c2;c++){s(13,c,1);s(14,c,1);} };
+  const plat=(r,c1,c2,t=1)=>{ for(let c=c1;c<=c2;c++) s(r,c,t); };
+
+  gnd(0,42); gnd(46,68); gnd(72,95); gnd(99,122);
+  gnd(126,148); gnd(153,178); gnd(182,212); gnd(216,239);
+
+  s(9,16,2); s(9,22,3); s(9,28,4); s(9,33,5); s(9,34,3); s(9,35,5);
+  s(4,44,2); s(4,50,5); s(4,51,3); s(4,52,5);
+  s(8,74,3); s(8,80,5); s(8,85,2); s(8,90,5);
+  s(7,104,4); s(7,110,5); s(7,111,3);
+
+  plat(7,126,131); plat(6,136,141); plat(5,146,151);
+  plat(7,161,166); plat(7,178,183); plat(6,194,199);
+
+  for(let i=0;i<9;i++){ const c=24+i*18;
+    s(11,c,7); s(12,c,8); s(13,c,8);
+    if(i%3===0){ s(10,c,7); s(11,c,8); }
+  }
+
+  for(let c=12;c<16;c++) s(6,c,'c');
+  for(let c=54;c<59;c++) s(5,c,'c');
+  for(let c=100;c<106;c++) s(4,c,'c');
+  for(let c=165;c<171;c++) s(4,c,'c');
+
+  [24,36,50,62,76,88,102,116,130,142,160,172,186,200].forEach(c=>s(12,c,'g'));
+  [38,80,122,166,208].forEach(c=>s(12,c,'k'));
+  s(12,2,'M'); s(3,232,'F');
+  return {map:rows,world:'2-1',W,H};
+}
+
+const LEVELS={level1:buildLevel1(), level2:buildLevel2()};
+
+/* ═══════════════════════════════════════════════════════
+   SCENE: PRELOAD
+═══════════════════════════════════════════════════════ */
+class ScenePreload extends Phaser.Scene{
+  constructor(){ super('Preload'); }
+  create(){ buildSprites(this); GD.reset(); this.scene.start('MainMenu'); }
+}
+
+/* ═══════════════════════════════════════════════════════
+   SCENE: MAIN MENU
+═══════════════════════════════════════════════════════ */
+class SceneMainMenu extends Phaser.Scene{
+  constructor(){ super('MainMenu'); }
+  create(){
+    const W=800,H=480;
+    // Sky
+    const sky=this.add.graphics();
+    sky.fillGradientStyle(0x5C94FC,0x5C94FC,0x9CE2FF,0x9CE2FF,1);
+    sky.fillRect(0,0,W,H);
+    // Clouds
+    this._clouds=[];
+    for(let i=0;i<6;i++){
+      const img=this.add.image(Phaser.Math.Between(0,W),Phaser.Math.Between(30,150),'cloud').setScale(2.5);
+      this._clouds.push({img,spd:Phaser.Math.FloatBetween(15,45)});
+    }
+    // Hills
+    for(let i=0;i<5;i++) this.add.image(i*200+80,H-90,'hill').setScale(3).setTint(0x1a7a1a);
+    // Ground strip
+    for(let x=0;x<W;x+=16) this.add.image(x+8,H-8,'ground');
+    // Title canvas
+    const tc=mkC(700,70); const tg=tc.getContext('2d');
+    tg.shadowColor='#7A4400'; tg.shadowOffsetX=4; tg.shadowOffsetY=4;
+    tg.fillStyle='#FFD700'; tg.font='bold 52px monospace';
+    tg.textAlign='center'; tg.fillText('SUPER MARIO BROS',350,54);
+    this.textures.addCanvas('title_tx',tc);
+    this.add.image(W/2,H*0.28,'title_tx');
+    // Mario deco
+    this.add.image(W/2,H*0.55,'mb_idle').setScale(4);
+    // Blink text
+    this._blink=this.add.text(W/2,H*0.80,'CLICK  OR  PRESS  SPACE  TO  START',{
+      fontSize:'17px',fontFamily:'monospace',color:'#FFFFFF',
+      stroke:'#000000',strokeThickness:4}).setOrigin(0.5);
+    this.time.addEvent({delay:500,loop:true,callback:()=>this._blink.setVisible(!this._blink.visible)});
+    // Input
+    this.input.keyboard.once('keydown-SPACE',()=>this._go());
+    this.input.once('pointerdown',()=>this._go());
+  }
+  _go(){ SFX.ctx(); this.scene.start('LevelSelect'); }
+  update(_,dt){
+    for(const cl of this._clouds){
+      cl.img.x+=cl.spd*dt/1000;
+      if(cl.img.x>870) cl.img.x=-60;
+    }
+  }
+}
+
+/* ═══════════════════════════════════════════════════════
+   SCENE: LEVEL SELECT
+═══════════════════════════════════════════════════════ */
+class SceneLevelSelect extends Phaser.Scene{
+  constructor(){ super('LevelSelect'); }
+  create(){
+    const W=800,H=480;
+    const sky=this.add.graphics();
+    sky.fillGradientStyle(0x5C94FC,0x5C94FC,0x9CE2FF,0x9CE2FF,1);
+    sky.fillRect(0,0,W,H);
+    for(let x=0;x<W;x+=16) this.add.image(x+8,H-8,'ground');
+
+    this.add.text(W/2,55,'SELECT  WORLD',{fontSize:'30px',fontFamily:'monospace',
+      color:'#FFD700',stroke:'#000',strokeThickness:5}).setOrigin(0.5);
+
+    const opts=[
+      {key:'level1',world:'1-1',label:'WORLD 1-1',x:W*0.33,y:H*0.46},
+      {key:'level2',world:'2-1',label:'WORLD 2-1',x:W*0.67,y:H*0.46}
+    ];
+    opts.forEach((o,i)=>{
+      const bx=this.add.graphics();
+      const draw=(col)=>{bx.clear();bx.fillStyle(col,1);bx.fillRoundedRect(o.x-95,o.y-38,190,76,10);
+        bx.lineStyle(4,0x8B5500);bx.strokeRoundedRect(o.x-95,o.y-38,190,76,10);};
+      draw(0xFFD700);
+      this.add.text(o.x,o.y,o.label,{fontSize:'22px',fontFamily:'monospace',color:'#000'}).setOrigin(0.5);
+      this.add.image(o.x,o.y+70,'mb_idle').setScale(3);
+      const z=this.add.zone(o.x,o.y,190,76).setInteractive();
+      z.on('pointerover',()=>draw(0xFFA500)).on('pointerout',()=>draw(0xFFD700));
+      z.on('pointerdown',()=>this._start(o.key,o.world));
+    });
+
+    // Keyboard shortcut
+    this.input.keyboard.on('keydown-ONE',()=>this._start('level1','1-1'));
+    this.input.keyboard.on('keydown-TWO',()=>this._start('level2','2-1'));
+
+    // Stats
+    this.add.text(W/2,H*0.78,`LIVES: ${GD.lives}   SCORE: ${String(GD.score).padStart(6,'0')}`,
+      {fontSize:'16px',fontFamily:'monospace',color:'#FFF',stroke:'#000',strokeThickness:3}).setOrigin(0.5);
+
+    // Back
+    const back=this.add.text(55,38,'◀ BACK',{fontSize:'15px',fontFamily:'monospace',
+      color:'#FFF',stroke:'#000',strokeThickness:3,backgroundColor:'#555',padding:{x:8,y:4}})
+      .setOrigin(0.5).setInteractive();
+    back.on('pointerdown',()=>this.scene.start('MainMenu'));
+    back.on('pointerover',()=>back.setColor('#FFD700')).on('pointerout',()=>back.setColor('#FFF'));
+  }
+  _start(key,world){ GD.levelKey=key; GD.world=world; GD.time=300;
+    this.scene.start('GameLevel',{levelKey:key,world}); }
+}
+
+/* ═══════════════════════════════════════════════════════
+   SCENE: GAME LEVEL
+═══════════════════════════════════════════════════════ */
+class SceneGame extends Phaser.Scene{
+  constructor(){ super('GameLevel'); }
+
+  init(data){
+    this.levelKey=data.levelKey||'level1';
+    this.curWorld=data.world||'1-1';
+    this._paused=false; this._dead=false; this._complete=false;
+    this._timeLeft=GD.time||300;
+    this._walkF=0; this._walkT=0;
+    this._coinF=0; this._coinT=0;
+    this._invT=0; this._flickT=0;
+    this._hurtCD=0;
+    this._mJumpUsed=false;
+    this._mb={left:false,right:false,jump:false};
+  }
+
+  create(){
+    const ld=LEVELS[this.levelKey];
+    this._map=ld.map;
+    this._mW=ld.W; this._mH=ld.H;
+    this._lW=ld.W*T; this._lH=ld.H*T;
+
+    this.physics.world.setBounds(0,0,this._lW,this._lH+300);
+    this.physics.world.gravity.y=800;
+
+    /* groups */
+    this.gGround   =this.physics.add.staticGroup();
+    this.gBrick    =this.physics.add.staticGroup();
+    this.gQuestion =this.physics.add.staticGroup();
+    this.gCoin     =this.physics.add.group();
+    this.gPowerup  =this.physics.add.group();
+    this.gEnemy    =this.physics.add.group();
+    this.gShell    =this.physics.add.group();
+
+    this._marioStart={x:48,y:this._lH-80};
+    this._flagZone=null;
+
+    this._buildMap();
+    this._spawnPlayer();
+
+    /* camera */
+    this.cameras.main.setBounds(0,0,this._lW,this._lH);
+    this.cameras.main.startFollow(this._player,false,0.1,1);
+
+    /* colliders */
+    const P=this._player;
+    this.physics.add.collider(P,this.gGround);
+    this.physics.add.collider(P,this.gBrick,  this._onPlayerHitBrick,   null,this);
+    this.physics.add.collider(P,this.gQuestion,this._onPlayerHitQ,       null,this);
+    this.physics.add.collider(this.gEnemy, this.gGround);
+    this.physics.add.collider(this.gEnemy, this.gBrick);
+    this.physics.add.collider(this.gEnemy, this.gQuestion);
+    this.physics.add.collider(this.gShell, this.gGround);
+    this.physics.add.collider(this.gShell, this.gBrick);
+    this.physics.add.collider(this.gPowerup,this.gGround);
+    this.physics.add.collider(this.gPowerup,this.gBrick);
+    this.physics.add.collider(this.gPowerup,this.gQuestion);
+    this.physics.add.overlap(P,this.gCoin,    this._collectCoin,  null,this);
+    this.physics.add.overlap(P,this.gPowerup, this._collectPower, null,this);
+    this.physics.add.overlap(P,this.gEnemy,   this._touchEnemy,   null,this);
+    this.physics.add.overlap(P,this.gShell,   this._touchShell,   null,this);
+    this.physics.add.overlap(this.gShell,this.gEnemy,this._shellKillEnemy,null,this);
+
+    /* HUD */
+    this._buildHUD();
+
+    /* controls */
+    this._keys=this.input.keyboard.createCursorKeys();
+    this._w=this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.W);
+    this._a=this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.A);
+    this._d=this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.D);
+    this._sp=this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
+    this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ESC).on('down',()=>this._togglePause());
+    this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.P).on('down',()=>this._togglePause());
+
+    /* timer */
+    this._timerEv=this.time.addEvent({delay:1000,loop:true,callback:()=>{
+      if(this._paused||this._dead) return;
+      if(--this._timeLeft<=0){this._timeLeft=0;this._triggerGameOver();}
+    }});
+
+    /* pause overlay */
+    this._pauseGfx=this.add.graphics().setScrollFactor(0).setDepth(200);
+    this._pauseTxt=this.add.text(400,240,'PAUSED\n\nP / ESC  to  resume',{
+      fontSize:'30px',fontFamily:'monospace',color:'#FFD700',
+      stroke:'#000',strokeThickness:6,align:'center'})
+      .setOrigin(0.5).setScrollFactor(0).setDepth(201).setVisible(false);
+
+    /* mobile buttons */
+    this._buildMobile();
+
+    SFX.bgStart();
+  }
+
+  /* ─── MAP BUILD ─── */
+  _buildMap(){
+    for(let r=0;r<this._mH;r++){
+      for(let c=0;c<this._mW;c++){
+        const v=this._map[r][c];
+        if(!v) continue;
+        const x=c*T+T/2, y=r*T+T/2;
+        if(v===1){ this.gGround.create(x,y,'ground').setImmovable(true).refreshBody(); }
+        else if(v===5){ const b=this.gBrick.create(x,y,'brick').setImmovable(true).refreshBody(); b.btype='brick'; }
+        else if(v===2||v===3||v===4){
+          const q=this.gQuestion.create(x,y,'question').setImmovable(true).refreshBody();
+          q.qtype=v===2?'mushroom':v===4?'star':'coin'; q.used=false;
+          this.tweens.add({targets:q,y:y-2,yoyo:true,duration:450,repeat:-1,ease:'Sine.easeInOut'});
+        }
+        else if(v===6){ this.gGround.create(x,y,'used_block').setImmovable(true).refreshBody(); }
+        else if(v===7){ // pipe top (occupies 2 cols wide)
+          const pt=this.gGround.create(x,y,'pipe_top');
+          pt.setDisplaySize(32,16).setImmovable(true).refreshBody();
+        }
+        else if(v===8){
+          const pb=this.gGround.create(x,y,'pipe_body');
+          pb.setDisplaySize(32,16).setImmovable(true).refreshBody();
+        }
+        else if(v==='c'){
+          const cn=this.gCoin.create(x,y,'coin0');
+          cn.body.allowGravity=false; cn.body.setSize(10,10);
+        }
+        else if(v==='g'){ this._spawnGoomba(x,y); }
+        else if(v==='k'){ this._spawnKoopa(x,y); }
+        else if(v==='M'){ this._marioStart={x,y:y-8}; }
+        else if(v==='F'){ this._buildFlag(x,y); }
+      }
+    }
+  }
+
+  _buildFlag(x,y){
+    this.add.image(x,y+68,'flag_pole').setOrigin(0.5,0).setDepth(1);
+    this._flagImg=this.add.image(x+12,y+8,'flag').setDepth(2);
+    const base=this.gGround.create(x,y+140,'ground');
+    base.setDisplaySize(16,16).setImmovable(true).refreshBody();
+    this._flagZone=this.add.zone(x,y+68,20,136);
+    this.physics.world.enable(this._flagZone);
+    this._flagZone.body.allowGravity=false;
+    this._flagZone.body.setSize(20,136);
+  }
+
+  /* ─── PLAYER ─── */
+  _spawnPlayer(){
+    this._player=this.physics.add.sprite(this._marioStart.x,this._marioStart.y,'m_idle');
+    this._player.setCollideWorldBounds(false);
+    this._player.body.setMaxVelocityY(600);
+    this._player.setDepth(5);
+    this._player.flipX=false;
+    this._refreshPlayerSize();
+  }
+
+  _refreshPlayerSize(){
+    if(GD.isBig){ this._player.setDisplaySize(16,32); this._player.body.setSize(12,30); }
+    else {        this._player.setDisplaySize(16,16); this._player.body.setSize(10,14); }
+  }
+
+  /* ─── ENEMIES ─── */
+  _spawnGoomba(x,y){
+    const e=this.gEnemy.create(x,y-8,'goomba0');
+    e.etype='goomba'; e.dir=-1; e.wt=0; e.wf=0; e.dead=false;
+    e.body.setGravityY(0); e.setVelocityX(-60);
+  }
+  _spawnKoopa(x,y){
+    const e=this.gEnemy.create(x,y-12,'koopa0');
+    e.setDisplaySize(16,24);
+    e.etype='koopa'; e.dir=-1; e.wt=0; e.wf=0; e.dead=false; e.shelled=false;
+    e.body.setGravityY(0); e.setVelocityX(-60);
+  }
+
+  /* ─── HUD ─── */
+  _buildHUD(){
+    const W=800;
+    const hbg=this.add.graphics().setScrollFactor(0).setDepth(50);
+    hbg.fillStyle(0x000000,0.55); hbg.fillRect(0,0,W,34);
+
+    this._hearts=[];
+    for(let i=0;i<3;i++){
+      this._hearts.push(this.add.image(14+i*19,17,'heart').setScrollFactor(0).setDepth(51).setScale(1.1));
+    }
+    this._scoreTxt=this.add.text(W/2-90,8,'SCORE:000000',
+      {fontSize:'13px',fontFamily:'monospace',color:'#FFF'}).setScrollFactor(0).setDepth(51);
+    this.add.image(W/2+44,17,'coin0').setScrollFactor(0).setDepth(51);
+    this._coinTxt=this.add.text(W/2+53,8,'×00',
+      {fontSize:'13px',fontFamily:'monospace',color:'#FFD700'}).setScrollFactor(0).setDepth(51);
+    this._timeTxt=this.add.text(W-130,8,'TIME:300',
+      {fontSize:'13px',fontFamily:'monospace',color:'#FFF'}).setScrollFactor(0).setDepth(51);
+    this._worldTxt=this.add.text(W-45,8,`W${this.curWorld}`,
+      {fontSize:'13px',fontFamily:'monospace',color:'#9CE2FF'}).setScrollFactor(0).setDepth(51);
+  }
+
+  _updateHUD(){
+    for(let i=0;i<3;i++) this._hearts[i].setTexture(i<GD.lives?'heart':'heart_empty');
+    this._scoreTxt.setText('SCORE:'+String(GD.score).padStart(6,'0'));
+    this._coinTxt.setText('×'+String(GD.coins).padStart(2,'0'));
+    this._timeTxt.setText('TIME:'+String(this._timeLeft).padStart(3,'0'));
+  }
+
+  /* ─── MOBILE ─── */
+  _buildMobile(){
+    const H=480;
+    const bs={fontSize:'26px',fontFamily:'monospace',color:'#FFF',
+      backgroundColor:'rgba(0,0,0,0.35)',padding:{x:14,y:10}};
+    this._btnL=this.add.text(38,H-58,'◀',bs).setScrollFactor(0).setDepth(60).setInteractive();
+    this._btnR=this.add.text(110,H-58,'▶',bs).setScrollFactor(0).setDepth(60).setInteractive();
+    this._btnJ=this.add.text(762,H-58,'▲',bs).setScrollFactor(0).setDepth(60).setInteractive().setOrigin(1,0);
+    const mb=this._mb;
+    this._btnL.on('pointerdown',()=>mb.left=true).on('pointerup',()=>mb.left=false).on('pointerout',()=>mb.left=false);
+    this._btnR.on('pointerdown',()=>mb.right=true).on('pointerup',()=>mb.right=false).on('pointerout',()=>mb.right=false);
+    this._btnJ.on('pointerdown',()=>mb.jump=true).on('pointerup',()=>mb.jump=false).on('pointerout',()=>mb.jump=false);
+  }
+
+  /* ─── PAUSE ─── */
+  _togglePause(){
+    this._paused=!this._paused;
+    if(this._paused){
+      this.physics.pause(); SFX.bgStop();
+      this._pauseGfx.fillStyle(0x000000,0.65); this._pauseGfx.fillRect(0,0,800,480);
+      this._pauseTxt.setVisible(true);
+    } else {
+      this.physics.resume(); SFX.bgStart();
+      this._pauseGfx.clear(); this._pauseTxt.setVisible(false);
+    }
+  }
+
+  /* ─── COLLISIONS ─── */
+  _onPlayerHitBrick(player,block){
+    if(!block.active) return;
+    if(player.body.velocity.y<0 && player.y>block.y){
+      if(GD.isBig){ SFX.breakBlk(); this._breakBlock(block); GD.score+=50; }
+      else { SFX.bump(); this.tweens.add({targets:block,y:block.y-4,yoyo:true,duration:80}); }
+    }
+  }
+  _onPlayerHitQ(player,block){
+    if(!block.active||block.used) return;
+    if(player.body.velocity.y<0 && player.y>block.y){
+      block.used=true; this.tweens.killTweensOf(block); SFX.bump();
+      this.tweens.add({targets:block,y:block.y-5,yoyo:true,duration:90,onComplete:()=>{
+        if(block.active){
+          this.gQuestion.remove(block,false,false);
+          this.gGround.add(block); block.setTexture('used_block'); block.refreshBody();
+        }
+      }});
+      this._spawnQContent(block.x,block.y,block.qtype);
+    }
+  }
+
+  _breakBlock(b){
+    const x=b.x, y=b.y; b.destroy();
+    const cols=[0xB13425,0xE55533,0xA05421];
+    for(let i=0;i<8;i++){
+      const g=this.add.graphics(); g.fillStyle(cols[i%3]); g.fillRect(0,0,5,5);
+      g.x=x+Phaser.Math.Between(-6,6); g.y=y;
+      this.tweens.add({targets:g,
+        x:g.x+Phaser.Math.Between(-40,40), y:g.y+Phaser.Math.Between(-60,-10),
+        alpha:0, duration:400, onComplete:()=>g.destroy()});
+    }
+  }
+
+  _spawnQContent(x,y,type){
+    if(type==='coin'){
+      GD.score+=200; GD.coins++; this._checkCoins(); SFX.coin();
+      const ci=this.add.image(x,y-8,'coin0').setDepth(3);
+      this.tweens.add({targets:ci,y:y-40,alpha:0,duration:500,onComplete:()=>ci.destroy()});
+      return;
+    }
+    if(type==='mushroom'){
+      const m=this.gPowerup.create(x,y-18,'mushroom');
+      m.ptype='mushroom'; m.body.setGravityY(0); m.setVelocityX(60);
+      this.tweens.add({targets:m,y:y-22,duration:200,onComplete:()=>{m.body.setGravityY(200);}});
+    } else {
+      const s=this.gPowerup.create(x,y-18,'star');
+      s.ptype='star'; s.setVelocityX(80); s.setVelocityY(-200);
+    }
+    SFX.powerup();
+  }
+
+  _collectCoin(_,coin){
+    if(!coin.active) return; coin.destroy();
+    GD.score+=200; GD.coins++; this._checkCoins(); SFX.coin();
+  }
+  _checkCoins(){
+    if(GD.coins>=100){ GD.coins-=100; GD.lives++; SFX.oneUp(); }
+  }
+
+  _collectPower(_,pu){
+    if(!pu.active) return;
+    const t=pu.ptype; pu.destroy();
+    if(t==='mushroom'){
+      if(!GD.isBig){ GD.isBig=true; this._refreshPlayerSize(); }
+      GD.score+=1000;
+    } else {
+      GD.isInvincible=true; this._invT=10000; GD.score+=1000;
+    }
+    SFX.powerup();
+  }
+
+  _touchEnemy(player,enemy){
+    if(!enemy.active||enemy.dead) return;
+    if(GD.isInvincible){ this._killEnemy(enemy); return; }
+    const pb=player.getBounds(), eb=enemy.getBounds();
+    // stomp: player falling + player bottom above enemy center
+    if(player.body.velocity.y>50 && pb.bottom<eb.centerY+6){
+      this._killEnemy(enemy);
+      player.setVelocityY(-220); SFX.stomp();
+      GD.score+=enemy.etype==='koopa'?200:100;
+    } else { this._hurtPlayer(); }
+  }
+
+  _touchShell(player,shell){
+    if(!shell.active) return;
+    const spd=Math.abs(shell.body.velocity.x);
+    if(spd>30){
+      if(GD.isInvincible){ shell.destroy(); return; }
+      this._hurtPlayer();
+    } else {
+      const dir=player.x<shell.x?1:-1;
+      shell.setVelocityX(dir*300); SFX.stomp();
+    }
+  }
+
+  _shellKillEnemy(shell,enemy){
+    if(!shell.active||!enemy.active) return;
+    if(Math.abs(shell.body.velocity.x)<30) return;
+    this._killEnemy(enemy); GD.score+=100; SFX.stomp();
+  }
+
+  _killEnemy(e){
+    if(!e.active||e.dead) return;
+    e.dead=true;
+    if(e.etype==='koopa'&&!e.shelled){
+      e.shelled=true; e.setTexture('koopa_shell');
+      e.setVelocityX(0); e.setDisplaySize(16,16); e.body.setSize(14,14);
+      this.gEnemy.remove(e,false,false); this.gShell.add(e); e.dead=false;
+      return;
+    }
+    if(e.etype==='goomba'){
+      e.setTexture('goomba_dead'); e.setVelocityX(0); e.body.allowGravity=false;
+      e.setDisplaySize(16,8); this.time.delayedCall(280,()=>e.destroy());
+    } else { e.destroy(); }
+  }
+
+  _hurtPlayer(){
+    if(this._dead||this._hurtCD>0) return;
+    if(GD.isInvincible) return;
+    if(GD.isBig){
+      GD.isBig=false; this._refreshPlayerSize();
+      GD.isInvincible=true; this._invT=2000; this._hurtCD=2000; return;
+    }
+    this._triggerDeath();
+  }
+
+  _triggerDeath(){
+    if(this._dead) return; this._dead=true;
+    SFX.bgStop(); SFX.death();
+    this._player.setVelocityY(-420); this._player.body.allowGravity=false;
+    this.time.delayedCall(600,()=>{ this._player.body.allowGravity=true; });
+    this.time.delayedCall(2200,()=>{
+      GD.lives--;
+      if(GD.lives<=0){ GD.lives=0; this._triggerGameOver(); }
+      else { this.scene.restart({levelKey:this.levelKey,world:this.curWorld}); }
+    });
+  }
+
+  _triggerGameOver(){
+    SFX.bgStop(); SFX.over();
+    this.time.delayedCall(1600,()=>this.scene.start('GameOver'));
+  }
+
+  _triggerComplete(){
+    if(this._complete) return; this._complete=true;
+    SFX.bgStop(); SFX.clear();
+    if(this._flagImg) this.tweens.add({targets:this._flagImg,y:this._flagImg.y+110,duration:900});
+    this.physics.pause();
+    this.time.delayedCall(2200,()=>{
+      this.scene.start('LevelComplete',{score:GD.score,coins:GD.coins,time:this._timeLeft,world:this.curWorld});
+    });
+  }
+
+  /* ─── UPDATE ─── */
+  update(_,dt){
+    if(this._paused||this._dead) return;
+
+    const P=this._player;
+    if(this._hurtCD>0) this._hurtCD-=dt;
+
+    /* invincibility */
+    if(GD.isInvincible){
+      this._invT-=dt; this._flickT+=dt;
+      if(this._flickT>90){ this._flickT=0; P.setVisible(!P.visible); }
+      if(this._invT<=0){ GD.isInvincible=false; P.setVisible(true); }
+    }
+
+    /* ground check */
+    const onGround=P.body.blocked.down;
+
+    /* input */
+    const left  =this._keys.left.isDown  ||this._a.isDown   ||this._mb.left;
+    const right =this._keys.right.isDown ||this._d.isDown   ||this._mb.right;
+    const jDown =this._keys.up.isDown    ||this._w.isDown   ||this._sp.isDown||this._mb.jump;
+    const jJust =Phaser.Input.Keyboard.JustDown(this._keys.up)||
+                 Phaser.Input.Keyboard.JustDown(this._w)||
+                 Phaser.Input.Keyboard.JustDown(this._sp)||
+                 (this._mb.jump&&!this._mJumpUsed);
+    if(this._mb.jump&&!this._mJumpUsed) this._mJumpUsed=true;
+    if(!this._mb.jump) this._mJumpUsed=false;
+
+    /* horizontal */
+    const spd=180;
+    if(left&&!right)       { P.setVelocityX(-spd); P.setFlipX(true);  }
+    else if(right&&!left)  { P.setVelocityX( spd); P.setFlipX(false); }
+    else {
+      const vx=P.body.velocity.x;
+      const dec=Math.min(Math.abs(vx),800*dt/1000);
+      P.setVelocityX(vx>0?Math.max(0,vx-dec):Math.min(0,vx+dec));
+    }
+
+    /* jump */
+    if(jJust&&onGround){ P.setVelocityY(-480); SFX.jump(); }
+
+    /* animation */
+    this._animPlayer(dt, P, onGround);
+
+    /* enemies */
+    this._updateEnemies(dt);
+
+    /* coin anim */
+    this._coinT+=dt;
+    if(this._coinT>160){ this._coinT=0; this._coinF=(this._coinF+1)%4;
+      this.gCoin.getChildren().forEach(c=>c.setTexture('coin'+this._coinF)); }
+
+    /* powerup bounce off walls */
+    this.gPowerup.getChildren().forEach(p=>{
+      if(p.body.blocked.left||p.body.blocked.right) p.setVelocityX(-p.body.velocity.x);
+    });
+
+    /* death pit */
+    if(P.y>this._lH+120&&!this._dead) this._triggerDeath();
+
+    /* flag overlap */
+    if(this._flagZone&&!this._complete){
+      if(Phaser.Geom.Intersects.RectangleToRectangle(P.getBounds(),this._flagZone.getBounds()))
+        this._triggerComplete();
+    }
+
+    this._updateHUD();
+  }
+
+  _animPlayer(dt,P,onGround){
+    const big=GD.isBig, pre=big?'mb_':'m_';
+    const spd=Math.abs(P.body.velocity.x);
+    if(!onGround){ P.setTexture(pre+'jump'); return; }
+    if(spd>10){
+      this._walkT+=dt;
+      if(this._walkT>130){ this._walkT=0; this._walkF=(this._walkF+1)%3; }
+      P.setTexture(pre+this._walkF);
+    } else { P.setTexture(pre+'idle'); }
+  }
+
+  _updateEnemies(dt){
+    const camL=this.cameras.main.scrollX-80;
+    const all=[...this.gEnemy.getChildren(),...this.gShell.getChildren()];
+    for(const e of all){
+      if(!e.active||e.dead) continue;
+      if(e.x<camL){ e.destroy(); continue; }
+
+      /* wall bounce */
+      if(e.body.blocked.left)  { e.dir=1;  e.setVelocityX( Math.abs(e.body.velocity.x)||60); }
+      if(e.body.blocked.right) { e.dir=-1; e.setVelocityX(-Math.abs(e.body.velocity.x)||60); }
+
+      /* edge turn (don't walk off ledges) */
+      if(e.body.blocked.down&&!e.shelled){
+        const probe=e.x+e.dir*14;
+        const hasFloor=
+          this.gGround.getChildren().some(g=>Math.abs(g.x-probe)<14&&Math.abs(g.y-(e.y+16))<22)||
+          this.gBrick.getChildren().some(g=>Math.abs(g.x-probe)<14&&Math.abs(g.y-(e.y+16))<22)||
+          this.gQuestion.getChildren().some(g=>Math.abs(g.x-probe)<14&&Math.abs(g.y-(e.y+16))<22);
+        if(!hasFloor&&e.x>32){ e.dir*=-1; e.setVelocityX(e.dir*60); }
+      }
+
+      /* walk animation */
+      if(!e.shelled&&e.etype){
+        e.wt=(e.wt||0)+dt;
+        if(e.wt>200){ e.wt=0; e.wf=(e.wf+1)%2;
+          e.setTexture(e.etype+''+e.wf); }
+        e.setFlipX(e.dir>0);
+      }
+    }
+  }
+
+  shutdown(){ SFX.bgStop(); this.time.removeAllEvents(); }
+}
+
+/* ═══════════════════════════════════════════════════════
+   SCENE: LEVEL COMPLETE
+═══════════════════════════════════════════════════════ */
+class SceneLevelComplete extends Phaser.Scene{
+  constructor(){ super('LevelComplete'); }
+  init(d){ this._sc=d.score||0; this._co=d.coins||0; this._ti=d.time||0; this._wo=d.world||'1-1'; }
+  create(){
+    const W=800,H=480;
+    const bg=this.add.graphics();
+    bg.fillGradientStyle(0x000066,0x000066,0x003388,0x003388,1);
+    bg.fillRect(0,0,W,H);
+
+    // coin particles
+    this._pts=[];
+    for(let i=0;i<22;i++){
+      const img=this.add.image(Phaser.Math.Between(0,W),Phaser.Math.Between(0,H),'coin0').setScale(1.8);
+      this._pts.push({img,vy:-Phaser.Math.FloatBetween(50,130),vx:Phaser.Math.FloatBetween(-20,20)});
+    }
+
+    // star decoration
+    for(let i=0;i<8;i++) this.add.image(Phaser.Math.Between(0,W),Phaser.Math.Between(60,400),'star').setScale(1.5).setAlpha(0.6);
+
+    this.add.text(W/2,H*0.18,'★ LEVEL CLEARED! ★',{fontSize:'34px',fontFamily:'monospace',
+      color:'#FFD700',stroke:'#000',strokeThickness:6}).setOrigin(0.5);
+    this.add.text(W/2,H*0.34,`WORLD  ${this._wo}`,{fontSize:'22px',fontFamily:'monospace',color:'#9CE2FF'}).setOrigin(0.5);
+    this.add.text(W/2,H*0.46,`SCORE    ${String(this._sc).padStart(6,'0')}`,{fontSize:'20px',fontFamily:'monospace',color:'#FFF'}).setOrigin(0.5);
+    this.add.text(W/2,H*0.56,`COINS    ×${String(this._co).padStart(2,'0')}`,{fontSize:'20px',fontFamily:'monospace',color:'#FFD700'}).setOrigin(0.5);
+    this.add.text(W/2,H*0.66,`TIME     ${String(this._ti).padStart(3,'0')}`,{fontSize:'20px',fontFamily:'monospace',color:'#9CE2FF'}).setOrigin(0.5);
+
+    GD.score+=this._ti*10; // time bonus
+
+    const btn=this.add.text(W/2,H*0.83,'CONTINUE',{fontSize:'26px',fontFamily:'monospace',
+      color:'#000',backgroundColor:'#FFD700',padding:{x:22,y:10}}).setOrigin(0.5).setInteractive();
+    btn.on('pointerdown',()=>this.scene.start('LevelSelect'));
+    btn.on('pointerover',()=>btn.setBackgroundColor('#FFA500'));
+    btn.on('pointerout', ()=>btn.setBackgroundColor('#FFD700'));
+
+    this.input.keyboard.once('keydown-ENTER',()=>this.scene.start('LevelSelect'));
+    this.input.keyboard.once('keydown-SPACE',()=>this.scene.start('LevelSelect'));
+  }
+  update(_,dt){
+    for(const p of this._pts){
+      p.img.y+=p.vy*dt/1000; p.img.x+=p.vx*dt/1000;
+      if(p.img.y<-20){ p.img.y=500; p.img.x=Phaser.Math.Between(0,800); }
+    }
+  }
+}
+
+/* ═══════════════════════════════════════════════════════
+   SCENE: GAME OVER
+═══════════════════════════════════════════════════════ */
+class SceneGameOver extends Phaser.Scene{
+  constructor(){ super('GameOver'); }
+  create(){
+    const W=800,H=480;
+    this.add.graphics().fillStyle(0x000000).fillRect(0,0,W,H);
+    this.add.text(W/2,H*0.28,'GAME  OVER',{fontSize:'52px',fontFamily:'monospace',
+      color:'#E52521',stroke:'#600000',strokeThickness:8}).setOrigin(0.5);
+    this.add.text(W/2,H*0.50,`FINAL SCORE : ${String(GD.score).padStart(6,'0')}`,
+      {fontSize:'22px',fontFamily:'monospace',color:'#FFF'}).setOrigin(0.5);
+
+    const btn=this.add.text(W/2,H*0.68,'TRY  AGAIN',{fontSize:'26px',fontFamily:'monospace',
+      color:'#FFF',backgroundColor:'#E52521',padding:{x:20,y:10}}).setOrigin(0.5).setInteractive();
+    btn.on('pointerdown',()=>{ GD.reset(); this.scene.start('MainMenu'); });
+    btn.on('pointerover',()=>btn.setBackgroundColor('#B13425'));
+    btn.on('pointerout', ()=>btn.setBackgroundColor('#E52521'));
+
+    const hint=this.add.text(W/2,H*0.84,'PRESS  ENTER  TO  CONTINUE',
+      {fontSize:'15px',fontFamily:'monospace',color:'#888'}).setOrigin(0.5);
+    this.time.addEvent({delay:550,loop:true,callback:()=>hint.setVisible(!hint.visible)});
+
+    this.input.keyboard.once('keydown-ENTER',()=>{ GD.reset(); this.scene.start('MainMenu'); });
+    this.input.keyboard.once('keydown-SPACE',()=>{ GD.reset(); this.scene.start('MainMenu'); });
+  }
+}
+
+/* ═══════════════════════════════════════════════════════
+   PHASER CONFIG
+═══════════════════════════════════════════════════════ */
+new Phaser.Game({
+  type: Phaser.AUTO,
+  width: 800,
+  height: 480,
+  backgroundColor: '#000',
+  physics:{
+    default:'arcade',
+    arcade:{ gravity:{y:0}, debug:false }
+  },
+  scale:{
+    mode: Phaser.Scale.FIT,
+    autoCenter: Phaser.Scale.CENTER_BOTH,
+    width: 800,
+    height: 480
+  },
+  scene:[ScenePreload,SceneMainMenu,SceneLevelSelect,SceneGame,SceneLevelComplete,SceneGameOver]
+});
+</script>
+</body>
+</html>
